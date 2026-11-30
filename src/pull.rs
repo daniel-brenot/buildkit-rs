@@ -108,23 +108,32 @@ pub async fn pull_image_with_progress<F: FileSystem>(
 ) -> Result<PulledImage, Error> {
     let client = client_for_platform(platform);
     let auth = auth_for_reference(reference);
+    pull_image_with_client(store, reference, platform, progress, &client, &auth).await
+}
+
+async fn pull_image_with_client<F: FileSystem>(
+    store: &ImageStore<F>,
+    reference: &Reference,
+    platform: &Platform,
+    progress: &mut dyn PullProgress,
+    client: &Client,
+    auth: &oci_distribution::secrets::RegistryAuth,
+) -> Result<PulledImage, Error> {
     tracing::debug!(image = %reference, os = %platform.os, arch = %platform.architecture, "fetching manifest and layers");
 
     let (tag, repository) = pulling_from_parts(reference);
     progress.event(PullEvent::PullingFrom { tag, repository });
 
-    let (manifest, digest, config_blob) = client.pull_manifest_and_config(reference, &auth).await?;
+    let (manifest, digest) = client.pull_image_manifest(reference, auth).await?;
     validate_layer_media_types(&manifest.layers)?;
 
     let layer_digests: Vec<String> = manifest.layers.iter().map(|l| l.digest.clone()).collect();
 
     // Docker `--pull=always`: still consult the registry, but skip re-download
     // when the local digest and layer blobs already match.
-    if store.layers_match(reference, platform, &digest, &layer_digests) {
-        let config = store.image_config(reference, platform).or_else(|_| {
-            serde_json::from_str(&config_blob)
-                .map_err(|e| Error::other(format!("image config: {e}")))
-        })?;
+    if let Some(config) = store.layers_match(reference, platform, &digest, &layer_digests)
+        .then(|| store.image_config(reference, platform).ok()).flatten()
+    {
         tracing::debug!(image = %reference, %digest, "image already up to date");
         return Ok(PulledImage {
             reference: reference.clone(),
@@ -140,7 +149,12 @@ pub async fn pull_image_with_progress<F: FileSystem>(
         });
     }
 
-    let config: ConfigFile = serde_json::from_str(&config_blob)
+    // Config is content-addressed by the manifest. Fetch it only on a cache
+    // miss, using the same authenticated client and platform-selected manifest.
+    // Invalid local configuration falls through here and is repaired by put_image.
+    let mut config_blob = Vec::new();
+    client.pull_blob(reference, &manifest.config, &mut config_blob).await?;
+    let config: ConfigFile = serde_json::from_slice(&config_blob)
         .map_err(|e| Error::other(format!("image config: {e}")))?;
 
     let progress = Arc::new(Mutex::new(progress));
@@ -290,3 +304,7 @@ pub async fn pull_image_default<F: FileSystem>(
 ) -> Result<PulledImage, Error> {
     pull_image(store, reference, &default_pull_platform()).await
 }
+
+#[cfg(test)]
+#[path = "pull_cache_tests.rs"]
+mod cache_tests;
