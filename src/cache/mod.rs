@@ -1,7 +1,7 @@
 //! Docker overlay2 local layer cache.
 //!
 //! Each instruction produces a chain id:
-//! `sha256(parent_id || "\\n" || instruction_key)`.
+//! `sha256("buildkit-snapshot-v2\\n" || parent_id || "\\n" || instruction_key)`.
 //! Snapshots use Docker's overlay2 graph-driver layout. Cache hits return a
 //! path into the snapshot (no copy). Callers must copy-on-write before
 //! mutating the rootfs. Packed `layer.tar.gz` blobs are stored after the first
@@ -134,9 +134,11 @@ impl LayerCache {
     }
 }
 
-/// Compute the chain id `sha256(parent || "\\n" || instruction_key)` as hex.
+/// Compute the chain id `sha256("buildkit-snapshot-v2\\n" || parent || "\\n" || instruction_key)` as hex.
 pub fn chain_id(parent: &str, instruction_key: &str) -> String {
     let mut hasher = Sha256::new();
+    // v2 snapshots retain symlinks that older packed blobs discarded.
+    hasher.update(b"buildkit-snapshot-v2\n");
     hasher.update(parent.as_bytes());
     hasher.update(b"\n");
     hasher.update(instruction_key.as_bytes());

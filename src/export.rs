@@ -242,7 +242,18 @@ fn add_dir<F: FileSystem, W: Write>(
         let name = entry.name;
         let rel = prefix.join(&name);
         let path = entry.path;
-        if entry.is_dir {
+        // Do not follow directory links or discard dangling links. The target
+        // belongs to the guest namespace and must survive the archive unchanged.
+        if entry.is_symlink {
+            let target = fs.read_link(&path)?;
+            let mut header = Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_mode(0o777);
+            header.set_size(0);
+            let tar_path = rel.to_string_lossy().replace('\\', "/");
+            archive.append_link(&mut header, tar_path, target)
+                .map_err(|e| Error::other(format!("tar symlink: {e}")))?;
+        } else if entry.is_dir {
             let mut header = Header::new_gnu();
             header.set_entry_type(tar::EntryType::Directory);
             header.set_mode(0o755);
@@ -281,4 +292,30 @@ pub(crate) fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
 /// Working directory for an in-progress build under the data root.
 pub fn work_dir(build_root: &Path, id: &str) -> PathBuf {
     build_root.join(id)
+}
+
+#[cfg(all(test, unix))]
+mod symlink_export_tests {
+    use super::*;
+    #[test]
+    fn preserves_file_directory_absolute_and_dangling_symlinks() {
+        let root = std::env::temp_dir().join(format!("buildkit-export-links-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(root.join("usr/lib")).unwrap();
+        std::fs::write(root.join("usr/lib/loader"), b"loader bytes").unwrap();
+        let links = [("lib", "usr/lib"), ("loader", "/usr/lib/loader"), ("relative", "usr/lib/loader"), ("dangling", "absent"), ("cycle", "cycle")];
+        for (path, target) in links { std::os::unix::fs::symlink(target, root.join(path)).unwrap(); }
+        let packed = pack_rootfs(&crate::fs::LocalFs, &root).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(packed.as_slice()));
+        let mut found = std::collections::HashMap::new();
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            if entry.header().entry_type().is_symlink() {
+                found.insert(entry.path().unwrap().into_owned(), entry.link_name().unwrap().unwrap().into_owned());
+            }
+        }
+        for (path, target) in links { assert_eq!(found.get(Path::new(path)), Some(&PathBuf::from(target))); }
+        assert_eq!(found.len(), links.len());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
